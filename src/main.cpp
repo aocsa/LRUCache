@@ -1,3 +1,5 @@
+#include <iostream>
+#include <string>
 #include "LRUCache.hpp"
 
 int main()
@@ -15,4 +17,5 @@ int main()
   sampleCache -> getValueFromKey("b");
   sampleCache -> insertKeyValuePair("a",5);
   std::cout << "The value from key 'a' is: " << *(sampleCache -> getValueFromKey("a")) << "\n";
+  delete sampleCache;
 }

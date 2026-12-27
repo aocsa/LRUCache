@@ -1,4 +1,5 @@
-#include <iostream>
+#ifndef NODE_HPP
+#define NODE_HPP
 
 template <class KeyType, class DataType>
 struct Node
@@ -13,3 +14,5 @@ struct Node
       data = _data;
     }
 };
+
+#endif // NODE_HPP
