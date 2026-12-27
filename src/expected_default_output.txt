@@ -1,0 +1,5 @@
+The most recently used key was: c
+The value from key 'a' is: 1
+The most recently used key was: a
+The value from key 'b' is: 
+The value from key 'a' is: 5
