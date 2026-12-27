@@ -60,6 +60,53 @@ El metodo consiste en lo siguiente:
 * Un tamaño maximo menor que 1 lanza *std::invalid_argument*.
 * Un cache no se puede copiar (el constructor de copia y la asignacion por copia estan eliminados).
 
+## Expiracion (TTL)
+
+* El constructor acepta un TTL por defecto en milisegundos: `LRUCache<K, D> cache(tamano, ttlMs);` (igual para *FIFOCache* y *Cache*). Si se omite vale 0.
+* `insertKeyValuePair(k, d)` usa el TTL por defecto; `insertKeyValuePair(k, d, ttlMs)` fija un TTL solo para esa entrada.
+* Un TTL de 0 significa que la entrada nunca expira. Un TTL negativo lanza *std::invalid_argument*.
+* Una entrada expira cuando `ahora >= ahora_de_insercion + ttl`. Una entrada expirada nunca se retorna: *getValueFromKey* la elimina y retorna *nullptr*, y *getMostRecentKey* nunca retorna una llave expirada (lanza *std::out_of_range* si todas expiraron).
+* Actualizar una llave viva reemplaza su valor y su expiracion. Si la llave ya expiro, se elimina y se inserta de nuevo como llave nueva.
+* Al insertar una llave nueva en un cache lleno, primero se eliminan las entradas expiradas; solo si sigue lleno se expulsa la mas antigua (head del LRU o del FIFO).
+* `removeExpired()` elimina todas las entradas expiradas y retorna cuantas fueron.
+
+Las entradas con TTL se guardan ademas en un indice ordenado por expiracion (`std::multimap`), cuyo iterador vive en el *Node*, asi que nunca se recorren todas las entradas.
+
+## Reloj y estadisticas
+
+* El reloj por defecto es `std::chrono::steady_clock` en milisegundos. `setClock(std::function<long long()>)` lo reemplaza, por ejemplo en las pruebas, que nunca duermen.
+* `getStats()` retorna un *CacheStats* con `hits`, `misses`, `evictions` y `expirations`. Solo *getValueFromKey* cuenta aciertos y fallos; una consulta a una entrada expirada cuenta una expiracion y un fallo.
+* `resetStats()` pone los cuatro contadores en 0.
+
+### Ejemplo
+
+```cpp
+long long ahora = 0;
+LRUCache<std::string, int> cache(3, 1000); // TTL por defecto: 1 s
+cache.setClock([&ahora]() { return ahora; });
+cache.insertKeyValuePair("a", 1);          // expira en 1000
+cache.insertKeyValuePair("b", 2, 0);       // nunca expira
+ahora = 1000;
+cache.getValueFromKey("a");                // nullptr: expiro
+CacheStats s = cache.getStats();           // misses == 1, expirations == 1
+cache.resetStats();
+```
+
+## Programa de demostracion
+
+`main.cpp` lee dos variables de entorno:
+
+* `LRUCACHE_SIZE`: tamaño del cache, por defecto 3, rango 1..1000000.
+* `LRUCACHE_TTL_MS`: TTL por defecto en milisegundos, por defecto 0 (sin expiracion), rango 0..86400000.
+
+Un valor que no es un numero o esta fuera de rango detiene el programa con un mensaje que nombra la variable. Con los valores por defecto la salida no cambia.
+
+## Costos con TTL
+
+* Una consulta a una entrada sin TTL sigue siendo O(1), con una sola comparacion extra (`expiresAt != 0`); no se llama al reloj.
+* Insertar o actualizar con TTL, y expirar una entrada, cuesta O(log n) por el indice.
+* Eliminar k entradas expiradas cuesta O(k log n).
+
 ## Pruebas
 
 Las pruebas estan en `src/tests.cpp` y no usan ningun framework. Se compilan con AddressSanitizer y UndefinedBehaviorSanitizer y se ejecutan con:
