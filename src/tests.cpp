@@ -306,6 +306,310 @@ static void testMissingKey()
   CHECK(cache.getMostRecentKey() == "a");
 }
 
+// ---- TTL and statistics (fake clock, never sleeps) ----
+
+template <class K, class D>
+class TestTtlLRU : public LRUCache<K, D>
+{
+  public:
+    TestTtlLRU(int n, long long ttl = 0) : LRUCache<K, D>(n, ttl) {}
+    int size() { return Cache<K, D>::queue.getSize(); }
+    std::size_t indexSize() { return Cache<K, D>::expiryIndex.size(); }
+    std::size_t mapSize() { return Cache<K, D>::hashMap.size(); }
+};
+
+template <class K, class D>
+class TestTtlFIFO : public FIFOCache<K, D>
+{
+  public:
+    TestTtlFIFO(int n, long long ttl = 0) : FIFOCache<K, D>(n, ttl) {}
+    int size() { return Cache<K, D>::queue.getSize(); }
+    std::size_t indexSize() { return Cache<K, D>::expiryIndex.size(); }
+    std::size_t mapSize() { return Cache<K, D>::hashMap.size(); }
+};
+
+static void testTtlDefaultAndPerInsert()
+{
+  long long now = 1000;
+  TestTtlLRU<std::string, int> cache(5, 100);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("def", 1);          // default ttl 100 -> expires at 1100
+  cache.insertKeyValuePair("own", 2, 50);      // expires at 1050
+  cache.insertKeyValuePair("forever", 3, 0);   // never expires
+  CHECK(cache.indexSize() == 2);
+
+  now = 1049;
+  CHECK(cache.getValueFromKey("own") != nullptr);
+  now = 1050; // boundary: now == expiresAt is expired
+  CHECK(cache.getValueFromKey("own") == nullptr);
+  CHECK(cache.size() == 2 && cache.mapSize() == 2 && cache.indexSize() == 1);
+  now = 1099;
+  CHECK(cache.getValueFromKey("def") != nullptr);
+  now = 1100;
+  CHECK(cache.getValueFromKey("def") == nullptr);
+  now = 1000000000;
+  int *v = cache.getValueFromKey("forever");
+  CHECK(v != nullptr && *v == 3);
+  CHECK(cache.size() == 1 && cache.mapSize() == 1 && cache.indexSize() == 0);
+
+  // Without a default TTL nothing expires.
+  long long t = 0;
+  LRUCache<std::string, int> plain(2);
+  plain.setClock([&t]() { return t; });
+  plain.insertKeyValuePair("a", 1);
+  t = 1LL << 40;
+  CHECK(plain.getValueFromKey("a") != nullptr);
+}
+
+static void testTtlExpiredLookupCounters()
+{
+  long long now = 0;
+  LRUCache<std::string, int> cache(3);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("a", 1, 10);
+  CHECK(cache.getValueFromKey("a") != nullptr); // hit
+  CHECK(cache.getValueFromKey("x") == nullptr); // miss
+  now = 10;
+  CHECK(cache.getValueFromKey("a") == nullptr); // expiration + miss
+  CHECK(cache.getValueFromKey("a") == nullptr); // plain miss
+  CacheStats s = cache.getStats();
+  CHECK(s.hits == 1);
+  CHECK(s.misses == 3);
+  CHECK(s.expirations == 1);
+  CHECK(s.evictions == 0);
+}
+
+static void testTtlReinsertExpired()
+{
+  long long now = 0;
+  TestTtlLRU<std::string, int> cache(3);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("a", 1, 10);
+  cache.insertKeyValuePair("b", 2);
+  now = 20;
+  cache.insertKeyValuePair("a", 5, 10); // expired: removed, then inserted anew
+  CHECK(cache.getStats().expirations == 1);
+  CHECK(cache.size() == 2 && cache.indexSize() == 1);
+  CHECK(cache.getMostRecentKey() == "a");
+  int *v = cache.getValueFromKey("a");
+  CHECK(v != nullptr && *v == 5);
+  now = 29;
+  CHECK(cache.getValueFromKey("a") != nullptr);
+  // Updating a live key replaces its expiry.
+  cache.insertKeyValuePair("a", 6, 0);
+  CHECK(cache.indexSize() == 0);
+  now = 1000;
+  v = cache.getValueFromKey("a");
+  CHECK(v != nullptr && *v == 6);
+  cache.insertKeyValuePair("b", 7, 5); // live key gets a ttl
+  CHECK(cache.indexSize() == 1);
+  now = 1005;
+  CHECK(cache.getValueFromKey("b") == nullptr);
+  CHECK(cache.size() == 1 && cache.mapSize() == 1 && cache.indexSize() == 0);
+}
+
+static void testTtlFullCacheDropsExpiredFirst()
+{
+  long long now = 0;
+  TestTtlLRU<std::string, int> cache(3);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("old", 1);          // LRU, no ttl
+  cache.insertKeyValuePair("short", 2, 5);
+  cache.insertKeyValuePair("live", 3);
+  now = 5;
+  cache.insertKeyValuePair("new", 4);          // drops "short", keeps "old"
+  CHECK(cache.size() == 3);
+  CHECK(cache.getStats().expirations == 1);
+  CHECK(cache.getStats().evictions == 0);
+  CHECK(cache.getValueFromKey("old") != nullptr);
+  CHECK(cache.getValueFromKey("short") == nullptr);
+  // Nothing expired now: the LRU entry ("live") is evicted.
+  cache.insertKeyValuePair("newer", 5);
+  CHECK(cache.size() == 3 && cache.mapSize() == 3);
+  CHECK(cache.getStats().evictions == 1);
+  CHECK(cache.getValueFromKey("live") == nullptr);
+}
+
+static void testTtlMostRecentKey()
+{
+  long long now = 0;
+  LRUCache<std::string, int> cache(3);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("a", 1);
+  cache.insertKeyValuePair("b", 2, 10);
+  CHECK(cache.getMostRecentKey() == "b");
+  now = 10;
+  CHECK(cache.getMostRecentKey() == "a"); // skips the expired tail
+  CHECK(cache.getStats().expirations == 1);
+
+  LRUCache<std::string, int> all(3, 5);
+  all.setClock([&now]() { return now; });
+  all.insertKeyValuePair("x", 1);
+  all.insertKeyValuePair("y", 2);
+  now = 15;
+  bool thrown = false;
+  try { all.getMostRecentKey(); }
+  catch (const std::out_of_range &) { thrown = true; }
+  CHECK(thrown);
+  CHECK(all.getStats().expirations == 2);
+}
+
+static void testStatsAndReset()
+{
+  long long now = 0;
+  LRUCache<std::string, int> cache(2);
+  cache.setClock([&now]() { return now; });
+  CacheStats s = cache.getStats();
+  CHECK(s.hits == 0 && s.misses == 0 && s.evictions == 0 && s.expirations == 0);
+  cache.insertKeyValuePair("a", 1);
+  cache.insertKeyValuePair("b", 2);
+  cache.insertKeyValuePair("c", 3);  // evicts "a"
+  cache.getValueFromKey("b");        // hit
+  cache.getValueFromKey("a");        // miss
+  cache.insertKeyValuePair("d", 4, 1);  // evicts "c"
+  now = 1;
+  CHECK(cache.removeExpired() == 1);
+  CHECK(cache.removeExpired() == 0);
+  s = cache.getStats();
+  CHECK(s.hits == 1 && s.misses == 1 && s.evictions == 2 && s.expirations == 1);
+  cache.resetStats();
+  s = cache.getStats();
+  CHECK(s.hits == 0 && s.misses == 0 && s.evictions == 0 && s.expirations == 0);
+  CHECK(cache.getValueFromKey("b") != nullptr);
+  CHECK(cache.getStats().hits == 1);
+}
+
+static void testTtlFIFO()
+{
+  long long now = 0;
+  TestTtlFIFO<std::string, int> cache(3, 10);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("a", 1, 0);   // never expires, oldest
+  cache.insertKeyValuePair("b", 2);      // expires at 10
+  cache.insertKeyValuePair("c", 3, 20);  // expires at 20
+  CHECK(cache.getValueFromKey("a") != nullptr); // does not refresh "a"
+  now = 10;
+  CHECK(cache.getValueFromKey("b") == nullptr);
+  CHECK(cache.getStats().expirations == 1 && cache.getStats().misses == 1);
+  cache.insertKeyValuePair("d", 4, 0);
+  cache.insertKeyValuePair("e", 5, 0);   // full, nothing expired: evicts "a"
+  CHECK(cache.getStats().evictions == 1);
+  CHECK(cache.getValueFromKey("a") == nullptr);
+  now = 20;
+  cache.insertKeyValuePair("f", 6, 0);   // full: drops "c" instead of "d"
+  CHECK(cache.getStats().evictions == 1);
+  CHECK(cache.getStats().expirations == 2);
+  CHECK(cache.getValueFromKey("d") != nullptr);
+  CHECK(cache.getMostRecentKey() == "f");
+  CHECK(cache.size() == 3 && cache.mapSize() == 3 && cache.indexSize() == 0);
+}
+
+static void testNegativeTtl()
+{
+  bool thrown = false;
+  try { LRUCache<std::string, int> c(2, -1); }
+  catch (const std::invalid_argument &) { thrown = true; }
+  CHECK(thrown);
+  thrown = false;
+  try { FIFOCache<std::string, int> c(2, -5); }
+  catch (const std::invalid_argument &) { thrown = true; }
+  CHECK(thrown);
+  LRUCache<std::string, int> cache(2);
+  thrown = false;
+  try { cache.insertKeyValuePair("a", 1, -1); }
+  catch (const std::invalid_argument &) { thrown = true; }
+  CHECK(thrown);
+  CHECK(cache.getValueFromKey("a") == nullptr);
+}
+
+static void testTtlDestructorFreesIndexed()
+{
+  // Entries still in the expiry index are freed by the destructor (LeakSanitizer).
+  long long now = 0;
+  Cache<std::string, int> *base = new LRUCache<std::string, int>(4, 100);
+  base->setClock([&now]() { return now; });
+  base->insertKeyValuePair("a", 1);
+  base->insertKeyValuePair("b", 2, 0);
+  base->insertKeyValuePair("c", 3, 7);
+  delete base;
+}
+
+static void testNoTtlLookupDoesNotCallClock()
+{
+  int calls = 0;
+  LRUCache<std::string, int> cache(3);
+  cache.setClock([&calls]() { ++calls; return 5LL; });
+  cache.insertKeyValuePair("a", 1);
+  cache.insertKeyValuePair("b", 2, 0);
+  calls = 0;
+  CHECK(cache.getValueFromKey("a") != nullptr);
+  CHECK(cache.getValueFromKey("b") != nullptr);
+  CHECK(cache.getValueFromKey("zz") == nullptr);
+  CHECK(cache.getMostRecentKey() == "b");
+  CHECK(cache.removeExpired() == 0);
+  CHECK(calls == 0);
+}
+
+static void testFullCacheDropsAllExpired()
+{
+  long long now = 0;
+  TestTtlLRU<std::string, int> cache(4);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("keep", 1);
+  cache.insertKeyValuePair("e1", 2, 3);
+  cache.insertKeyValuePair("e2", 3, 2);
+  cache.insertKeyValuePair("late", 4, 100);
+  now = 3;
+  cache.insertKeyValuePair("new", 5);
+  CHECK(cache.size() == 3 && cache.mapSize() == 3 && cache.indexSize() == 1);
+  CacheStats s = cache.getStats();
+  CHECK(s.expirations == 2 && s.evictions == 0);
+  CHECK(s.hits == 0 && s.misses == 0); // inserts do not count hits or misses
+  CHECK(cache.getValueFromKey("keep") != nullptr);
+  CHECK(cache.getValueFromKey("late") != nullptr);
+  CHECK(cache.getMostRecentKey() == "late");
+}
+
+static void testUpdateLiveKeyUsesDefaultTtl()
+{
+  long long now = 0;
+  TestTtlLRU<std::string, int> cache(2, 10);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("a", 1);       // expires at 10
+  now = 8;
+  cache.insertKeyValuePair("a", 2);       // live update: expires at 18
+  CHECK(cache.size() == 1 && cache.indexSize() == 1);
+  CHECK(cache.getStats().expirations == 0);
+  now = 17;
+  int *v = cache.getValueFromKey("a");
+  CHECK(v != nullptr && *v == 2);
+  now = 18;
+  CHECK(cache.getValueFromKey("a") == nullptr);
+  CHECK(cache.size() == 0 && cache.mapSize() == 0 && cache.indexSize() == 0);
+}
+
+static void testFIFOMostRecentKeyAndThrows()
+{
+  long long now = 0;
+  FIFOCache<std::string, int> cache(3);
+  cache.setClock([&now]() { return now; });
+  cache.insertKeyValuePair("a", 1, 50);
+  cache.insertKeyValuePair("b", 2, 10);
+  CHECK(cache.getMostRecentKey() == "b");
+  now = 10;
+  CHECK(cache.getMostRecentKey() == "a");
+  now = 50;
+  bool thrown = false;
+  try { cache.getMostRecentKey(); }
+  catch (const std::out_of_range &) { thrown = true; }
+  CHECK(thrown);
+  CHECK(cache.getStats().expirations == 2);
+  thrown = false;
+  try { cache.insertKeyValuePair("c", 1, -3); }
+  catch (const std::invalid_argument &) { thrown = true; }
+  CHECK(thrown);
+}
+
 int main()
 {
   testListEmpty();
@@ -318,6 +622,19 @@ int main()
   testFIFO();
   testExceptions();
   testMissingKey();
+  testTtlDefaultAndPerInsert();
+  testTtlExpiredLookupCounters();
+  testTtlReinsertExpired();
+  testTtlFullCacheDropsExpiredFirst();
+  testTtlMostRecentKey();
+  testStatsAndReset();
+  testTtlFIFO();
+  testNegativeTtl();
+  testTtlDestructorFreesIndexed();
+  testNoTtlLookupDoesNotCallClock();
+  testFullCacheDropsAllExpired();
+  testUpdateLiveKeyUsesDefaultTtl();
+  testFIFOMostRecentKeyAndThrows();
 
   if (failures)
   {
