@@ -1,3 +1,4 @@
 *.o
 src/lruCache
 src/tests
+src/tests_tsan
