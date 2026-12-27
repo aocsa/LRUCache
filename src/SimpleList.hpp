@@ -1,5 +1,11 @@
+#ifndef SIMPLELIST_HPP
+#define SIMPLELIST_HPP
+
+#include <iostream>
 #include "Node.hpp"
 
+// Doubly linked list that owns its nodes: every node passed to insert is
+// deleted by popFront, erase or the destructor.
 template <class KeyType, class DataType>
 class DLList
 {
@@ -7,9 +13,34 @@ class DLList
     Node<KeyType, DataType> * head = nullptr;
     Node<KeyType, DataType> * tail = nullptr;
     int size = 0;
+
+    // Unlinks a node of this list without freeing it.
+    void unlink(Node<KeyType, DataType> * node)
+    {
+      if (node -> prev)
+        node -> prev -> next = node -> next;
+      else
+        head = node -> next;
+      if (node -> next)
+        node -> next -> prev = node -> prev;
+      else
+        tail = node -> prev;
+      node -> prev = nullptr;
+      node -> next = nullptr;
+      size--;
+    }
   public:
+    DLList() {}
+    DLList(const DLList &) = delete;
+    DLList & operator=(const DLList &) = delete;
+    ~DLList()
+    {
+      while (head != nullptr)
+        popFront();
+    }
     void insert(Node<KeyType, DataType> * newNode)
     {
+      newNode -> next = nullptr;
       if(!size)
         head = newNode;
       else
@@ -20,33 +51,22 @@ class DLList
     }
     void popFront()
     {
-      Node<KeyType, DataType> * tempHead = head;
-      head = tempHead -> next;
-      delete tempHead;
-      head -> prev = nullptr;
-      size--;
+      if (head == nullptr)
+        return;
+      erase(head);
     }
     void erase(Node<KeyType, DataType> * erasedNode)
     {
-      if (erasedNode == head)
-        popFront();
-      else
-      {
-        if(erasedNode == tail)
-        {
-          Node<KeyType, DataType> * tempTail = tail;
-          tail = tempTail -> prev;
-          delete tempTail;
-          tail -> next = nullptr;
-        }
-        else
-        {
-          (erasedNode -> prev) -> next = erasedNode -> next;
-          (erasedNode -> next) -> prev = erasedNode -> prev;
-          delete erasedNode;
-        }
-      }
-      size--;
+      unlink(erasedNode);
+      delete erasedNode;
+    }
+    // Moves a node of this list to the back without allocating or freeing.
+    void moveToBack(Node<KeyType, DataType> * node)
+    {
+      if (node == tail)
+        return;
+      unlink(node);
+      insert(node);
     }
     int getSize()
     {
@@ -70,3 +90,5 @@ class DLList
       }
     }
 };
+
+#endif // SIMPLELIST_HPP
